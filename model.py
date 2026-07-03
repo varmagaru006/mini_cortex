@@ -62,13 +62,37 @@ END_ID = tokenizer.convert_tokens_to_ids("<|end|>")
 print(f"Vocabulary size (with special tokens): {vocab_size:,}")
 
 
-def encode(text):
-    return tokenizer.encode(text)
+def batched_encode(texts, batch_size=1000, desc="tokenizing"):
+    """Tokenize a list of strings via the fast tokenizer's native batching.
+
+    Orders of magnitude faster than calling tokenizer.encode() once per string in a
+    Python loop, and prints progress so a large corpus doesn't look hung.
+    """
+    ids = []
+    total = len(texts)
+    for start in range(0, total, batch_size):
+        chunk = texts[start:start + batch_size]
+        for row in tokenizer(chunk, add_special_tokens=False)["input_ids"]:
+            ids.extend(row)
+        done = min(start + batch_size, total)
+        if done % (batch_size * 5) == 0 or done == total:
+            print(f"    {desc}: {done:,}/{total:,}")
+    return ids
+
+
+def cap_dataset(ds, max_examples, seed=0):
+    """Randomly subsample a HF dataset so prep time doesn't scale with huge configs."""
+    if len(ds) <= max_examples:
+        return ds
+    return ds.shuffle(seed=seed).select(range(max_examples))
 
 
 # =====================================================
 # DATASET MIXTURE (chat / QA / synthetic arithmetic)
 # =====================================================
+MAX_EXAMPLES_PER_CHAT_CONFIG = 40_000
+MAX_QA_EXAMPLES = 40_000
+
 def build_or_load(name, builder_fn):
     train_path = os.path.join(cache_dir, f"{name}_train.pt")
     val_path = os.path.join(cache_dir, f"{name}_val.pt")
@@ -92,7 +116,7 @@ ROLE_TAGS = {"system": "<|system|>", "user": "<|user|>", "assistant": "<|assista
 def build_chat_corpus():
     """General chat/instruction data from HuggingFaceTB/smoltalk."""
     configs = ["systemchats-30k", "smol-magpie-ultra", "everyday-conversations"]
-    train_tokens, val_tokens = [], []
+    train_texts, val_texts = [], []
     example_idx = 0
 
     for config in configs:
@@ -103,6 +127,9 @@ def build_chat_corpus():
             print(f"  skipping {config}: {e}")
             continue
 
+        ds = cap_dataset(ds, MAX_EXAMPLES_PER_CHAT_CONFIG)
+        print(f"  using {len(ds):,} examples from {config}")
+
         for example in ds:
             conversation = ""
             for msg in example["messages"]:
@@ -110,11 +137,12 @@ def build_chat_corpus():
                 conversation += f"{tag}{msg['content']}"
             conversation += "<|end|>"
 
-            tokens = encode(conversation)
-            bucket = val_tokens if example_idx % VAL_HOLD_OUT_EVERY == 0 else train_tokens
-            bucket.extend(tokens)
+            bucket = val_texts if example_idx % VAL_HOLD_OUT_EVERY == 0 else train_texts
+            bucket.append(conversation)
             example_idx += 1
 
+    train_tokens = batched_encode(train_texts, desc="chat train tokenize")
+    val_tokens = batched_encode(val_texts, desc="chat val tokenize")
     return train_tokens, val_tokens
 
 
@@ -122,7 +150,10 @@ def build_qa_corpus():
     """Short factual question-answering data from SQuAD."""
     print("  loading squad...")
     ds = load_dataset("squad", split="train")
-    train_tokens, val_tokens = [], []
+    ds = cap_dataset(ds, MAX_QA_EXAMPLES)
+    print(f"  using {len(ds):,} examples from squad")
+
+    train_texts, val_texts = [], []
 
     for i, example in enumerate(ds):
         question = example["question"].strip()
@@ -134,17 +165,18 @@ def build_qa_corpus():
             continue
 
         text = f"<|user|>{question}<|assistant|>{answer}<|end|>"
-        tokens = encode(text)
-        bucket = val_tokens if i % VAL_HOLD_OUT_EVERY == 0 else train_tokens
-        bucket.extend(tokens)
+        bucket = val_texts if i % VAL_HOLD_OUT_EVERY == 0 else train_texts
+        bucket.append(text)
 
+    train_tokens = batched_encode(train_texts, desc="qa train tokenize")
+    val_tokens = batched_encode(val_texts, desc="qa val tokenize")
     return train_tokens, val_tokens
 
 
 def build_math_corpus(n_examples=40_000, seed=0):
     """Synthetic templated arithmetic with an explicit step-by-step answer."""
     rng = random.Random(seed)
-    train_tokens, val_tokens = [], []
+    train_texts, val_texts = [], []
 
     for i in range(n_examples):
         a, b = rng.randint(0, 99), rng.randint(0, 99)
@@ -158,10 +190,11 @@ def build_math_corpus(n_examples=40_000, seed=0):
         answer = f"{a} {op} {b} = {result}. Answer: {result}"
         text = f"<|user|>{question}<|assistant|>{answer}<|end|>"
 
-        tokens = encode(text)
-        bucket = val_tokens if i % VAL_HOLD_OUT_EVERY == 0 else train_tokens
-        bucket.extend(tokens)
+        bucket = val_texts if i % VAL_HOLD_OUT_EVERY == 0 else train_texts
+        bucket.append(text)
 
+    train_tokens = batched_encode(train_texts, desc="math train tokenize")
+    val_tokens = batched_encode(val_texts, desc="math val tokenize")
     return train_tokens, val_tokens
 
 
